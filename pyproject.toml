@@ -11,14 +11,10 @@ dependencies = [
 [project.scripts]
 multi_agent_system_poc = "multi_agent_system_poc.main:run"
 run_crew = "multi_agent_system_poc.main:run"
-train = "multi_agent_system_poc.main:train"
-replay = "multi_agent_system_poc.main:replay"
-test = "multi_agent_system_poc.main:test"
-run_with_trigger = "multi_agent_system_poc.main:run_with_trigger"
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.crewai]
-type = "crew"
+type = "flow"
