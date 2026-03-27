@@ -7,16 +7,19 @@ This flow:
    - QA reviews it
 3. Collects all implemented code
 """
+import os
 from pydantic import BaseModel
 from crewai.flow.flow import Flow, listen, start
 
 from multi_agent_system_poc.crews.architect_crew import (
     create_architect_crew,
+    parse_tasks_from_text,
     TaskBreakdown,
     CodingTask,
 )
 from multi_agent_system_poc.crews.developer_crew import create_developer_crew
-from multi_agent_system_poc.crews.qa_crew import create_qa_crew
+from multi_agent_system_poc.crews.qa_crew import create_qa_crew, parse_review_result
+from multi_agent_system_poc.crews.senior_review_crew import create_senior_review_crew, parse_senior_review
 
 
 class ImplementedFunction(BaseModel):
@@ -30,7 +33,6 @@ class DevelopmentState(BaseModel):
     """State for the development flow."""
     project_spec: str = ""
     tasks: list[CodingTask] = []
-    current_task_index: int = 0
     implemented: list[ImplementedFunction] = []
     junior_llm: str | None = None
 
@@ -48,88 +50,75 @@ class DevelopmentFlow(Flow[DevelopmentState]):
         crew = create_architect_crew()
         result = crew.kickoff(inputs={"project_spec": self.state.project_spec})
         
-        if result.pydantic:
-            self.state.tasks = result.pydantic.tasks
-            print(f"\n✓ Architect created {len(self.state.tasks)} tasks")
-            for t in self.state.tasks:
-                print(f"  {t.task_number}. {t.function_name} ({t.file_path})")
-        else:
-            print("ERROR: Failed to parse tasks from architect")
-            self.state.tasks = []
+        # Parse tasks from raw text output (LM Studio doesn't support structured output)
+        breakdown = parse_tasks_from_text(result.raw)
+        self.state.tasks = breakdown.tasks
+        
+        print(f"\n✓ Architect created {len(self.state.tasks)} tasks")
+        for t in self.state.tasks:
+            print(f"  {t.task_number}. {t.function_name} ({t.file_path})")
 
     @listen(split_into_tasks)
-    def process_next_task(self) -> str:
-        """Process tasks one at a time."""
-        if self.state.current_task_index >= len(self.state.tasks):
-            return "all_done"
+    def process_all_tasks(self) -> str:
+        """Process all tasks one at a time in a loop."""
+        total = len(self.state.tasks)
         
-        task = self.state.tasks[self.state.current_task_index]
-        
-        print("\n" + "="*60)
-        print(f"PHASE 2: Junior implementing task {task.task_number}/{len(self.state.tasks)}")
-        print(f"  Function: {task.function_name}")
-        print(f"  File: {task.file_path}")
-        print("="*60 + "\n")
-        
-        # Build context from previously implemented code
-        context = self._build_context()
-        
-        # Junior implements the task
-        dev_crew = create_developer_crew(llm=self.state.junior_llm)
-        dev_result = dev_crew.kickoff(inputs={
-            "function_name": task.function_name,
-            "file_path": task.file_path,
-            "signature": task.signature,
-            "description": task.description,
-            "context": context,
-        })
-        
-        code = dev_result.raw
-        print(f"\n✓ Junior completed: {task.function_name}")
-        
-        # QA reviews
-        print("\n" + "-"*40)
-        print("QA reviewing...")
-        print("-"*40 + "\n")
-        
-        qa_crew = create_qa_crew()
-        qa_result = qa_crew.kickoff(inputs={
-            "function_name": task.function_name,
-            "signature": task.signature,
-            "description": task.description,
-            "code": code,
-        })
-        
-        approved = True
-        final_code = code
-        if qa_result.pydantic:
-            approved = qa_result.pydantic.approved
-            if qa_result.pydantic.fixed_code:
-                final_code = qa_result.pydantic.fixed_code
+        for idx, task in enumerate(self.state.tasks):
+            print("\n" + "="*60)
+            print(f"PHASE 2: Junior implementing task {idx + 1}/{total}")
+            print(f"  Function: {task.function_name}")
+            print(f"  File: {task.file_path}")
+            print("="*60 + "\n")
+            
+            # Build context from previously implemented code
+            context = self._build_context()
+            
+            # Junior implements the task
+            dev_crew = create_developer_crew(llm=self.state.junior_llm)
+            dev_result = dev_crew.kickoff(inputs={
+                "function_name": task.function_name,
+                "file_path": task.file_path,
+                "signature": task.signature,
+                "description": task.description,
+                "context": context,
+            })
+            
+            code = dev_result.raw
+            print(f"\n✓ Junior completed: {task.function_name}")
+            
+            # QA reviews
+            print("\n" + "-"*40)
+            print("QA reviewing...")
+            print("-"*40 + "\n")
+            
+            qa_crew = create_qa_crew()
+            qa_result = qa_crew.kickoff(inputs={
+                "function_name": task.function_name,
+                "signature": task.signature,
+                "description": task.description,
+                "code": code,
+            })
+            
+            # Parse review from raw text (LM Studio doesn't support structured output)
+            review = parse_review_result(qa_result.raw)
+            approved = review.approved
+            final_code = review.fixed_code if review.fixed_code else code
             print(f"✓ QA: {'APPROVED' if approved else 'FIXED'}")
+            
+            # Store implemented function
+            self.state.implemented.append(ImplementedFunction(
+                task=task,
+                code=final_code,
+                approved=approved,
+            ))
+            
+            # Save to actual file
+            self._save_code_to_file(task.file_path, task.function_name, final_code)
+            
+            # Senior reviews the complete file for syntax/linting
+            self._senior_file_review(task.file_path)
         
-        # Store implemented function
-        self.state.implemented.append(ImplementedFunction(
-            task=task,
-            code=final_code,
-            approved=approved,
-        ))
-        
-        # Move to next task
-        self.state.current_task_index += 1
-        
-        if self.state.current_task_index < len(self.state.tasks):
-            return "continue"
-        return "all_done"
-
-    @listen("continue")
-    def continue_processing(self) -> str:
-        """Continue with the next task."""
-        return self.process_next_task()
-
-    @listen("all_done")
-    def finalize(self) -> str:
-        """Generate final output with all implemented code."""
+        # Generate final output
         print("\n" + "="*60)
         print("PHASE 3: Final Output")
         print("="*60 + "\n")
@@ -138,7 +127,6 @@ class DevelopmentFlow(Flow[DevelopmentState]):
         
         # Save to file
         output_path = "output/implemented_code.md"
-        import os
         os.makedirs("output", exist_ok=True)
         with open(output_path, "w") as f:
             f.write(output)
@@ -158,6 +146,84 @@ class DevelopmentFlow(Flow[DevelopmentState]):
             context_parts.append(f"# {impl.task.file_path} - {impl.task.function_name}\n{impl.code}")
         
         return "\n\n".join(context_parts)
+
+    def _save_code_to_file(self, file_path: str, function_name: str, code: str) -> None:
+        """Save code to actual file, creating or appending as needed."""
+        # Prepend output folder
+        full_path = os.path.join("output", file_path)
+        
+        # Create directories if needed
+        os.makedirs(os.path.dirname(full_path), exist_ok=True)
+        
+        # Clean up the code - extract just the code, no markdown
+        clean_code = self._extract_code(code)
+        
+        # Check if file exists
+        if os.path.exists(full_path):
+            # Read existing content
+            with open(full_path, "r") as f:
+                existing = f.read()
+            
+            # Append new function with separator
+            with open(full_path, "a") as f:
+                f.write(f"\n\n# {function_name}\n")
+                f.write(clean_code)
+            print(f"  📝 Appended to {full_path}")
+        else:
+            # Create new file with imports header
+            with open(full_path, "w") as f:
+                f.write(f"# {file_path}\n")
+                f.write(f"# Auto-generated by multi-agent system\n\n")
+                f.write(clean_code)
+            print(f"  📄 Created {full_path}")
+
+    def _extract_code(self, raw: str) -> str:
+        """Extract clean code from LLM output, removing markdown."""
+        import re
+        
+        # Try to extract code from markdown blocks
+        code_match = re.search(r'```python\s*(.*?)\s*```', raw, re.DOTALL)
+        if code_match:
+            return code_match.group(1).strip()
+        
+        # Try generic code block
+        code_match = re.search(r'```\s*(.*?)\s*```', raw, re.DOTALL)
+        if code_match:
+            return code_match.group(1).strip()
+        
+        # Return as-is if no markdown
+        return raw.strip()
+
+    def _senior_file_review(self, file_path: str) -> None:
+        """Senior agent reviews the complete file for syntax/linting issues."""
+        full_path = os.path.join("output", file_path)
+        
+        if not os.path.exists(full_path):
+            return
+        
+        # Read current file content
+        with open(full_path, "r") as f:
+            file_content = f.read()
+        
+        print("\n" + "-"*40)
+        print(f"Senior reviewing {file_path}...")
+        print("-"*40 + "\n")
+        
+        review_crew = create_senior_review_crew()
+        result = review_crew.kickoff(inputs={
+            "file_path": file_path,
+            "file_content": file_content,
+        })
+        
+        needs_fix, fixed_content = parse_senior_review(result.raw)
+        
+        if needs_fix and fixed_content:
+            # Overwrite file with fixed content
+            with open(full_path, "w") as f:
+                f.write(fixed_content)
+            print(f"  🔧 Senior fixed {full_path}")
+        else:
+            print(f"  ✅ Senior approved {full_path}")
 
     def _generate_final_output(self) -> str:
         """Generate the final markdown output."""

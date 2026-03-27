@@ -14,13 +14,16 @@ def load_project_spec() -> str:
 
 def run():
     """Run the development flow."""
+    import os
     from multi_agent_system_poc.flow import DevelopmentFlow, DevelopmentState
+    
+    # Get junior LLM from env var if set
+    junior_llm = os.environ.get("JUNIOR_LLM")
     
     # Initialize state with project spec
     initial_state = DevelopmentState(
         project_spec=load_project_spec(),
-        # Uncomment and set if using local LLM for junior:
-        # junior_llm="ollama/qwen2.5:7b",
+        junior_llm=junior_llm,
     )
     
     flow = DevelopmentFlow(state=initial_state)
