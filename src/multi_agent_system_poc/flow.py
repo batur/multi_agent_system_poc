@@ -20,6 +20,7 @@ from multi_agent_system_poc.crews.architect_crew import (
 from multi_agent_system_poc.crews.developer_crew import create_developer_crew
 from multi_agent_system_poc.crews.qa_crew import create_qa_crew, parse_review_result
 from multi_agent_system_poc.crews.senior_review_crew import create_senior_review_crew, parse_senior_review
+from multi_agent_system_poc.crews.final_review_crew import create_final_review_crew, parse_readme_content
 
 
 class ImplementedFunction(BaseModel):
@@ -118,9 +119,16 @@ class DevelopmentFlow(Flow[DevelopmentState]):
             # Senior reviews the complete file for syntax/linting
             self._senior_file_review(task.file_path)
         
+        # Final senior review - check completeness and create README
+        print("\n" + "="*60)
+        print("PHASE 3: Senior Final Review & Documentation")
+        print("="*60 + "\n")
+        
+        self._final_project_review()
+        
         # Generate final output
         print("\n" + "="*60)
-        print("PHASE 3: Final Output")
+        print("PHASE 4: Final Output")
         print("="*60 + "\n")
         
         output = self._generate_final_output()
@@ -224,6 +232,52 @@ class DevelopmentFlow(Flow[DevelopmentState]):
             print(f"  🔧 Senior fixed {full_path}")
         else:
             print(f"  ✅ Senior approved {full_path}")
+
+    def _final_project_review(self) -> None:
+        """Final review: check completeness and create README."""
+        output_dir = "output"
+        
+        # Get list of generated files
+        file_list = []
+        file_contents = []
+        for root, dirs, files in os.walk(output_dir):
+            for file in files:
+                if file.endswith('.py'):
+                    rel_path = os.path.relpath(os.path.join(root, file), output_dir)
+                    file_list.append(rel_path)
+                    
+                    full_path = os.path.join(root, file)
+                    with open(full_path, "r") as f:
+                        content = f.read()
+                    file_contents.append(f"### {rel_path}\n```python\n{content}\n```")
+        
+        # Build completed tasks summary
+        completed_tasks = "\n".join([
+            f"- {impl.task.task_number}. {impl.task.function_name} ({impl.task.file_path}): {impl.task.description}"
+            for impl in self.state.implemented
+        ])
+        
+        print("Reviewing project completeness...")
+        print(f"  Files generated: {len(file_list)}")
+        print(f"  Tasks completed: {len(self.state.implemented)}")
+        
+        # Create final review crew
+        review_crew = create_final_review_crew()
+        result = review_crew.kickoff(inputs={
+            "project_spec": self.state.project_spec,
+            "completed_tasks": completed_tasks,
+            "file_list": "\n".join(file_list),
+            "file_contents": "\n\n".join(file_contents),
+        })
+        
+        # Parse and save README
+        readme_content = parse_readme_content(result.raw)
+        readme_path = os.path.join(output_dir, "README.md")
+        
+        with open(readme_path, "w") as f:
+            f.write(readme_content)
+        
+        print(f"  📝 Created {readme_path}")
 
     def _generate_final_output(self) -> str:
         """Generate the final markdown output."""
